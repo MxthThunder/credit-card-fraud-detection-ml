@@ -1,181 +1,127 @@
-# ============================================================
-# train.py - ML Training Pipeline for Credit Card Fraud Detection
-# Follows Intellipaat YouTube tutorial methodology
-# Models: Logistic Regression + Random Forest (Claude-1x class)
-# Dataset: Kaggle Credit Card Fraud Detection (creditcard.csv)
-# ============================================================
+"""Train and evaluate the fraud model.
 
+    python train.py                      # uses data/creditcard.csv
+    python train.py --data path/to.csv
+
+Design choices that matter for this dataset (0.17% fraud):
+  * Duplicates are dropped before splitting, so copies can't sit in both sets.
+  * Scaling and SMOTE live inside the pipeline, so they only ever see training folds.
+  * Models are compared by PR-AUC with 5-fold stratified cross-validation.
+  * The decision threshold is picked from out-of-fold predictions, never the test set.
+  * The 20% test set is used once, at the end.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import joblib
 import numpy as np
 import pandas as pd
-import pickle
-import os
-import warnings
-warnings.filterwarnings('ignore')
-
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score,
-    f1_score, roc_auc_score, confusion_matrix, classification_report
-)
 from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
+                             precision_recall_curve, precision_score, recall_score,
+                             roc_auc_score)
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.preprocessing import StandardScaler
 
-DATA_PATH  = os.path.join('data', 'creditcard.csv')
-MODEL_DIR  = 'models'
-os.makedirs(MODEL_DIR, exist_ok=True)
-os.makedirs('data', exist_ok=True)
+FEATURES = ["Time"] + [f"V{i}" for i in range(1, 29)] + ["Amount"]
+SEED = 42
 
-# ============================================================
-# STEP 1: LOAD & EXPLORE DATA
-# ============================================================
-def load_and_explore(path):
-    print('=' * 60)
-    print('STEP 1: Loading & Exploring Data')
-    print('=' * 60)
+
+def load_data(path):
     df = pd.read_csv(path)
-    print(f'Shape          : {df.shape}')
-    print(f'Columns        : {list(df.columns)}')
-    print(f'Missing values : {df.isnull().sum().sum()}')
-    print(f'Duplicate rows : {df.duplicated().sum()}')
-    print(f'\nClass Distribution:')
-    print(df['Class'].value_counts())
-    legit = df[df['Class'] == 0]
-    fraud = df[df['Class'] == 1]
-    print(f'\nLegitimate transactions : {len(legit):,} ({len(legit)/len(df)*100:.2f}%)')
-    print(f'Fraudulent transactions : {len(fraud):,} ({len(fraud)/len(df)*100:.4f}%)')
-    print(f'\nAmount Statistics (Legitimate):')
-    print(legit['Amount'].describe())
-    print(f'\nAmount Statistics (Fraud):')
-    print(fraud['Amount'].describe())
-    return df
-
-# ============================================================
-# STEP 2: PREPROCESS DATA
-# ============================================================
-def preprocess(df):
-    print('\n' + '=' * 60)
-    print('STEP 2: Preprocessing Data')
-    print('=' * 60)
-    # Remove duplicates
+    missing = set(FEATURES + ["Class"]) - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing columns: {sorted(missing)}")
     df = df.drop_duplicates()
-    print(f'After dedup shape: {df.shape}')
-    # Features: Time, V1-V28, Amount
-    feature_cols = ['Time'] + [f'V{i}' for i in range(1, 29)] + ['Amount']
-    X = df[feature_cols].values.copy()
-    y = df['Class'].values
-    # Scale Time (col 0) and Amount (col 29) - V1-V28 already PCA-scaled
-    scaler = StandardScaler()
-    X[:, [0, 29]] = scaler.fit_transform(X[:, [0, 29]])
-    print(f'Features shape : {X.shape}')
-    print(f'Labels   shape : {y.shape}')
-    print(f'Scaling applied to: Time, Amount')
-    return X, y, scaler
+    return df[FEATURES].to_numpy(dtype=np.float64), df["Class"].to_numpy(dtype=int)
 
-# ============================================================
-# STEP 3: HANDLE CLASS IMBALANCE WITH SMOTE
-# ============================================================
-def handle_imbalance(X_train, y_train):
-    print('\n' + '=' * 60)
-    print('STEP 3: Handling Class Imbalance with SMOTE')
-    print('=' * 60)
-    print(f'Before SMOTE: {np.bincount(y_train)}')
-    sm = SMOTE(random_state=42)
-    X_res, y_res = sm.fit_resample(X_train, y_train)
-    print(f'After  SMOTE: {np.bincount(y_res)}')
-    print(f'New shape   : {X_res.shape}')
-    return X_res, y_res
 
-# ============================================================
-# STEP 4: TRAIN MODELS
-# ============================================================
-def train_models(X_train, y_train):
-    print('\n' + '=' * 60)
-    print('STEP 4: Training Models (Logistic Regression + Random Forest)')
-    print('=' * 60)
-    # Logistic Regression (Claude-1x baseline)
-    print('\n[1/2] Training Logistic Regression...')
-    lr = LogisticRegression(
-        C=0.01, penalty='l2', solver='lbfgs',
-        max_iter=1000, class_weight='balanced', random_state=42
-    )
-    lr.fit(X_train, y_train)
-    print('  Done.')
-    # Random Forest (Claude-1x ensemble)
-    print('[2/2] Training Random Forest...')
-    rf = RandomForestClassifier(
-        n_estimators=100, max_depth=10, min_samples_split=5,
-        min_samples_leaf=2, class_weight='balanced',
-        random_state=42, n_jobs=-1
-    )
-    rf.fit(X_train, y_train)
-    print('  Done.')
-    return lr, rf
+def build_pipeline(classifier, smote_ratio=0.1):
+    """Scale Time and Amount (V1-V28 are already PCA output), oversample, classify."""
+    scale = ColumnTransformer([("scale", StandardScaler(), [0, len(FEATURES) - 1])],
+                              remainder="passthrough")
+    return Pipeline([("scale", scale),
+                     ("smote", SMOTE(sampling_strategy=smote_ratio, random_state=SEED)),
+                     ("model", classifier)])
 
-# ============================================================
-# STEP 5: EVALUATE MODELS
-# ============================================================
-def evaluate(model, X_test, y_test, name):
-    y_pred  = model.predict(X_test)
-    y_proba = model.predict_proba(X_test)[:, 1]
-    metrics = {
-        'Accuracy' : round(accuracy_score(y_test, y_pred)  * 100, 2),
-        'Precision': round(precision_score(y_test, y_pred) * 100, 2),
-        'Recall'   : round(recall_score(y_test, y_pred)    * 100, 2),
-        'F1-Score' : round(f1_score(y_test, y_pred)        * 100, 2),
-        'ROC-AUC'  : round(roc_auc_score(y_test, y_proba)  * 100, 2),
+
+def candidates():
+    return {
+        "Logistic Regression": build_pipeline(LogisticRegression(max_iter=1000, C=0.01)),
+        "Random Forest": build_pipeline(RandomForestClassifier(
+            n_estimators=100, max_depth=14, min_samples_leaf=2, max_features="sqrt",
+            n_jobs=-1, random_state=SEED)),
     }
-    print(f'\n--- {name} ---')
-    for k, v in metrics.items():
-        print(f'  {k:<12}: {v:.2f}%')
-    print(f'\n  Classification Report:')
-    print(classification_report(y_test, y_pred, target_names=['Legitimate', 'Fraud']))
-    print(f'  Confusion Matrix:')
-    print(confusion_matrix(y_test, y_pred))
-    return metrics
 
-# ============================================================
-# MAIN PIPELINE
-# ============================================================
+
+def best_f1_threshold(y_true, scores):
+    precision, recall, thresholds = precision_recall_curve(y_true, scores)
+    f1 = 2 * precision[:-1] * recall[:-1] / np.maximum(precision[:-1] + recall[:-1], 1e-12)
+    return float(thresholds[int(np.argmax(f1))])
+
+
+def cross_validate(pipeline, X, y, folds=5):
+    oof, pr, roc = np.zeros(len(y)), [], []
+    for train, valid in StratifiedKFold(folds, shuffle=True, random_state=SEED).split(X, y):
+        pipeline.fit(X[train], y[train])
+        oof[valid] = pipeline.predict_proba(X[valid])[:, 1]
+        pr.append(average_precision_score(y[valid], oof[valid]))
+        roc.append(roc_auc_score(y[valid], oof[valid]))
+    summary = {"pr_auc_mean": float(np.mean(pr)), "pr_auc_std": float(np.std(pr)),
+               "roc_auc_mean": float(np.mean(roc)), "roc_auc_std": float(np.std(roc))}
+    return summary, oof
+
+
+def score(y_true, scores, threshold):
+    predicted = (scores >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, predicted).ravel()
+    return {"precision": float(precision_score(y_true, predicted)),
+            "recall": float(recall_score(y_true, predicted)),
+            "f1": float(f1_score(y_true, predicted)),
+            "pr_auc": float(average_precision_score(y_true, scores)),
+            "roc_auc": float(roc_auc_score(y_true, scores)),
+            "true_positives": int(tp), "false_positives": int(fp),
+            "false_negatives": int(fn), "true_negatives": int(tn)}
+
+
 def main():
-    print('CREDIT CARD FRAUD DETECTION - TRAINING PIPELINE')
-    print('Reference: Intellipaat ML Project Tutorial')
-    print('=' * 60)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data", default="data/creditcard.csv")
+    parser.add_argument("--out", default="models")
+    args = parser.parse_args()
 
-    if not os.path.exists(DATA_PATH):
-        print(f'ERROR: Dataset not found at {DATA_PATH}')
-        print('Options:')
-        print('  1. Download from Kaggle: https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud')
-        print('     Place as data/creditcard.csv')
-        print('  2. Generate synthetic data: python generate_sample_data.py')
-        return
+    X, y = load_data(args.data)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, stratify=y, random_state=SEED)
+    print(f"{len(y):,} rows after removing duplicates, {y.sum()} fraud ({y.mean():.3%})")
 
-    # Pipeline
-    df               = load_and_explore(DATA_PATH)
-    X, y, scaler     = preprocess(df)
-    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
-    print(f'\nTrain: {X_tr.shape} | Test: {X_te.shape}')
-    X_tr_sm, y_tr_sm = handle_imbalance(X_tr, y_tr)
-    lr_model, rf_model = train_models(X_tr_sm, y_tr_sm)
+    cv, oof = {}, {}
+    for name, pipeline in candidates().items():
+        cv[name], oof[name] = cross_validate(pipeline, X_train, y_train)
+        print(f"{name}: PR-AUC {cv[name]['pr_auc_mean']:.3f} +/- {cv[name]['pr_auc_std']:.3f}, "
+              f"ROC-AUC {cv[name]['roc_auc_mean']:.3f}", flush=True)
 
-    print('\n' + '=' * 60)
-    print('STEP 5: Evaluation Results')
-    print('=' * 60)
-    lr_m = evaluate(lr_model, X_te, y_te, 'Logistic Regression')
-    rf_m = evaluate(rf_model, X_te, y_te, 'Random Forest')
+    best = max(cv, key=lambda name: cv[name]["pr_auc_mean"])
+    threshold = best_f1_threshold(y_train, oof[best])
+    model = candidates()[best].fit(X_train, y_train)
+    test = score(y_test, model.predict_proba(X_test)[:, 1], threshold)
+    print(f"Best: {best}, threshold {threshold:.3f}\nTest: {json.dumps(test, indent=2)}")
 
-    # Select best by F1 (most important for imbalanced classification)
-    best_model = rf_model if rf_m['F1-Score'] >= lr_m['F1-Score'] else lr_model
-    best_name  = 'Random Forest' if rf_m['F1-Score'] >= lr_m['F1-Score'] else 'Logistic Regression'
-    print(f'\n[BEST MODEL] {best_name} (F1={max(rf_m["F1-Score"], lr_m["F1-Score"]):.2f}%)')
+    out = Path(args.out)
+    out.mkdir(exist_ok=True)
+    joblib.dump({"pipeline": model, "threshold": threshold, "name": best},
+                out / "fraud_model.joblib", compress=3)
+    (out / "metrics.json").write_text(json.dumps({
+        "rows": int(len(y)), "fraud_rows": int(y.sum()), "test_rows": int(len(y_test)),
+        "best_model": best, "threshold": threshold,
+        "cross_validation": cv, "test": test}, indent=2) + "\n")
 
-    # Save
-    with open(os.path.join(MODEL_DIR, 'fraud_model.pkl'), 'wb')  as f: pickle.dump(best_model, f)
-    with open(os.path.join(MODEL_DIR, 'scaler.pkl'), 'wb')       as f: pickle.dump(scaler, f)
-    print(f'\nModel  saved -> models/fraud_model.pkl')
-    print(f'Scaler saved -> models/scaler.pkl')
-    print('\nAll done! Run: python app.py to start the web server.')
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

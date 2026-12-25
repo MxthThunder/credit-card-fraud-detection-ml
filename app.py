@@ -1,108 +1,94 @@
-# ============================================================
-# app.py - Credit Card Fraud Detection Flask Web Application
-# Based on Intellipaat ML Project | Logistic Regression + Random Forest
-# ============================================================
-
-from flask import Flask, request, jsonify, render_template
-import numpy as np
-import pickle
+"""Flask API and dashboard for the fraud model. Train first with `python train.py`."""
+import json
 import os
-from sklearn.preprocessing import StandardScaler
+from pathlib import Path
 
-app = Flask(__name__)
+import joblib
+import numpy as np
+from flask import Flask, jsonify, render_template, request
 
-# ---- Paths ----
-MODEL_PATH  = os.path.join('models', 'fraud_model.pkl')
-SCALER_PATH = os.path.join('models', 'scaler.pkl')
+FEATURES = ["Time"] + [f"V{i}" for i in range(1, 29)] + ["Amount"]
+MAX_RECORDS = 10_000
 
-model  = None
-scaler = None
 
-def load_artifacts():
-    global model, scaler
-    if os.path.exists(MODEL_PATH) and os.path.exists(SCALER_PATH):
-        with open(MODEL_PATH, 'rb') as f:  model  = pickle.load(f)
-        with open(SCALER_PATH, 'rb') as f: scaler = pickle.load(f)
-        print(f'[OK] Model ({type(model).__name__}) and scaler loaded.')
-    else:
-        print('[WARN] Model not found. Run python train.py first.')
+class BadInput(ValueError):
+    pass
 
-# ---- Routes ----
-@app.route('/')
-def index():
-    return render_template('index.html')
 
-@app.route('/health')
-def health():
-    return jsonify({'status': 'running', 'model_loaded': model is not None})
-
-@app.route('/model_info')
-def model_info():
-    if model is None:
-        return jsonify({'status': 'Model not loaded. Run train.py first.'}), 503
-    return jsonify({
-        'status': 'ready',
-        'model_type': type(model).__name__,
-        'n_features': 30,
-        'feature_names': ['Time'] + [f'V{i}' for i in range(1, 29)] + ['Amount'],
-        'classes': ['Legitimate (0)', 'Fraud (1)']
-    })
-
-@app.route('/predict', methods=['POST'])
-def predict():
-    """Single transaction prediction."""
-    if model is None:
-        return jsonify({'error': 'Model not loaded. Run train.py first.'}), 503
+def parse_records(records):
+    if not isinstance(records, list) or not records:
+        raise BadInput("Send at least one record.")
+    if len(records) > MAX_RECORDS:
+        raise BadInput(f"Send at most {MAX_RECORDS} records at a time.")
+    for i, row in enumerate(records):
+        if not isinstance(row, list) or len(row) != len(FEATURES):
+            raise BadInput(f"Record {i} must be a list of {len(FEATURES)} numbers.")
     try:
-        data     = request.get_json(force=True)
-        features = data.get('features', [])
-        if len(features) != 30:
-            return jsonify({'error': f'Expected 30 features, got {len(features)}.'}), 400
+        X = np.array(records, dtype=float)
+    except (TypeError, ValueError):
+        raise BadInput("Every feature must be a number.") from None
+    if not np.isfinite(X).all():
+        raise BadInput("Every feature must be a finite number.")
+    return X
 
-        X = np.array(features, dtype=float).reshape(1, -1)
-        # Scale only Time (col 0) and Amount (col 29)
-        X[:, [0, 29]] = scaler.transform(X[:, [0, 29]])
 
-        pred  = int(model.predict(X)[0])
-        proba = model.predict_proba(X)[0]
+def create_app(bundle=None, model_dir=None):
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+    folder = Path(model_dir or os.environ.get("MODEL_DIR", "models"))
+    if bundle is None and (folder / "fraud_model.joblib").exists():
+        bundle = joblib.load(folder / "fraud_model.joblib")
+    metrics_file = folder / "metrics.json"
+    metrics = json.loads(metrics_file.read_text()) if metrics_file.exists() else None
 
-        return jsonify({
-            'prediction'            : pred,
-            'label'                 : 'FRAUD' if pred == 1 else 'LEGITIMATE',
-            'fraud_probability'     : round(float(proba[1]) * 100, 2),
-            'legitimate_probability': round(float(proba[0]) * 100, 2),
-            'risk_level'            : 'HIGH' if proba[1] > 0.7 else ('MEDIUM' if proba[1] > 0.3 else 'LOW')
-        })
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    def predict_rows(X):
+        """One model call for the whole batch."""
+        scores = bundle["pipeline"].predict_proba(X)[:, 1]
+        return [{"prediction": int(s >= bundle["threshold"]),
+                 "label": "FRAUD" if s >= bundle["threshold"] else "LEGITIMATE",
+                 "fraud_score": round(float(s), 4)} for s in scores]
 
-@app.route('/batch_predict', methods=['POST'])
-def batch_predict():
-    """Batch transaction predictions."""
-    if model is None:
-        return jsonify({'error': 'Model not loaded. Run train.py first.'}), 503
-    try:
-        records = request.get_json(force=True).get('records', [])
-        results, fraud_count = [], 0
-        for rec in records:
-            feats = rec.get('features', [])
-            if len(feats) != 30:
-                results.append({'error': 'Expected 30 features'})
-                continue
-            X = np.array(feats, dtype=float).reshape(1, -1)
-            X[:, [0, 29]] = scaler.transform(X[:, [0, 29]])
-            pred  = int(model.predict(X)[0])
-            proba = model.predict_proba(X)[0]
-            if pred == 1: fraud_count += 1
-            results.append({
-                'prediction'       : pred,
-                'label'            : 'FRAUD' if pred == 1 else 'LEGITIMATE',
-                'fraud_probability': round(float(proba[1]) * 100, 2)
-            })
-        return jsonify({'total': len(results), 'fraud_detected': fraud_count, 'results': results})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    def body():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise BadInput("Send a JSON object.")
+        return data
 
-if __name__ == '__main__':
-    load_artifacts()
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    @app.errorhandler(BadInput)
+    def bad_input(error):
+        return jsonify(error=str(error)), 400
+
+    @app.before_request
+    def need_model():
+        if bundle is None and request.path in ("/predict", "/batch_predict", "/model_info"):
+            return jsonify(error="No model yet. Run train.py first."), 503
+
+    @app.get("/")
+    def index():
+        return render_template("index.html")
+
+    @app.get("/health")
+    def health():
+        return jsonify(status="ok", model_loaded=bundle is not None)
+
+    @app.get("/model_info")
+    def model_info():
+        return jsonify(model=bundle["name"], threshold=bundle["threshold"],
+                       features=FEATURES, metrics=metrics)
+
+    @app.post("/predict")
+    def predict():
+        return jsonify({**predict_rows(parse_records([body().get("features")]))[0],
+                        "threshold": round(bundle["threshold"], 4)})
+
+    @app.post("/batch_predict")
+    def batch_predict():
+        results = predict_rows(parse_records(body().get("records")))
+        return jsonify(total=len(results), results=results,
+                       fraud_detected=sum(r["prediction"] for r in results))
+
+    return app
+
+
+if __name__ == "__main__":
+    create_app().run(host="127.0.0.1", port=5000)

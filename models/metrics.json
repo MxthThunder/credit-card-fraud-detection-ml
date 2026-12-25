@@ -1,0 +1,32 @@
+{
+  "rows": 283726,
+  "fraud_rows": 473,
+  "test_rows": 56746,
+  "best_model": "Random Forest",
+  "threshold": 0.6796469346798277,
+  "cross_validation": {
+    "Logistic Regression": {
+      "pr_auc_mean": 0.7533169171629128,
+      "pr_auc_std": 0.024418789291431296,
+      "roc_auc_mean": 0.980520135379513,
+      "roc_auc_std": 0.009124232611018407
+    },
+    "Random Forest": {
+      "pr_auc_mean": 0.8415969321484955,
+      "pr_auc_std": 0.02781621503104387,
+      "roc_auc_mean": 0.9822001340608952,
+      "roc_auc_std": 0.008400271381149151
+    }
+  },
+  "test": {
+    "precision": 0.9583333333333334,
+    "recall": 0.7263157894736842,
+    "f1": 0.8263473053892215,
+    "pr_auc": 0.817894287728972,
+    "roc_auc": 0.9769055035958858,
+    "true_positives": 69,
+    "false_positives": 3,
+    "false_negatives": 26,
+    "true_negatives": 56648
+  }
+}

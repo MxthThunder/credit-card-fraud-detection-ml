@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SecureVault - Fraud Detection System</title>
+    <title>Credit Card Fraud Detection</title>
     <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -534,8 +534,8 @@
                 <span class="shield-icon">🔐</span>
                 <span>Premium Fraud Detection</span>
             </div>
-            <h1>SecureVault</h1>
-            <p class="subtitle">Real-time Credit Card Fraud Detection System</p>
+            <h1>Fraud Detection</h1>
+            <p class="subtitle">Score a credit card transaction</p>
         </header>
 
         <div class="grid">
@@ -562,7 +562,7 @@
                 </div>
 
                 <div class="button-group">
-                    <button class="btn btn-primary" onclick="predict()">
+                    <button class="btn btn-primary" onclick="predict(this)">
                         <span>🔍 Analyze Transaction</span>
                     </button>
                     <button class="btn btn-secondary" onclick="loadSample('fraud')">
@@ -578,27 +578,27 @@
             <div class="card">
                 <div class="card-header">
                     <span class="card-icon">ℹ️</span>
-                    <h2 class="card-title">System Status</h2>
+                    <h2 class="card-title">About the Model</h2>
                 </div>
 
                 <div class="status-bar">
                     <span class="status-dot"></span>
-                    <span>Model: Ready for Analysis</span>
+                    <span>Random Forest</span>
                 </div>
 
                 <div style="margin-top: 24px;">
                     <p style="color: var(--text-secondary); font-size: 0.9rem; line-height: 1.6; margin-bottom: 16px;">
-                        SecureVault uses advanced machine learning algorithms to detect fraudulent credit card transactions in real-time with 100% accuracy.
+                        A Random Forest trained on the public Kaggle credit card dataset. These scores are from 56,746 transactions it never saw in training.
                     </p>
                     <div style="background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.3); padding: 16px; border-radius: 8px; margin-top: 16px;">
                         <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 8px;">
-                            <strong style="color: var(--accent);">✓ Advanced Detection</strong>
+                            <strong style="color: var(--accent);">95.8% precision: 69 of the 72 transactions it flagged were fraud</strong>
                         </p>
                         <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 8px;">
-                            <strong style="color: var(--accent);">✓ Real-time Processing</strong>
+                            <strong style="color: var(--accent);">72.6% recall: it caught 69 of 95 frauds</strong>
                         </p>
                         <p style="font-size: 0.85rem; color: var(--text-secondary);">
-                            <strong style="color: var(--accent);">✓ 24/7 Monitoring</strong>
+                            <strong style="color: var(--accent);">0.977 ROC-AUC</strong>
                         </p>
                     </div>
                 </div>
@@ -631,7 +631,7 @@
         }
 
         // Prediction function
-        async function predict() {
+        async function predict(btn) {
             const t = parseFloat(document.getElementById('time').value) || 0;
             const a = parseFloat(document.getElementById('amount').value) || 0;
             const v = [];
@@ -643,7 +643,6 @@
             const features = [t, ...v, a];
             
             try {
-                const btn = event.target;
                 btn.disabled = true;
                 
                 const r = await fetch('/predict', {
@@ -653,30 +652,25 @@
                 });
                 
                 const d = await r.json();
+                if (!r.ok) throw new Error(d.error);
                 const div = document.getElementById('res');
                 const isFraud = d.prediction === 1;
                 
                 div.className = 'result show ' + (isFraud ? 'fraud' : 'legitimate');
                 
-                const riskColor = d.fraud_probability > 70 ? 'fraud' : (d.fraud_probability > 30 ? 'warning' : 'legitimate');
-                
                 div.innerHTML = `
                     <div class="result-header">
                         <span class="result-icon">${isFraud ? '⚠️' : '✅'}</span>
-                        <h2 class="result-title">${isFraud ? 'FRAUD ALERT' : 'TRANSACTION VERIFIED'}</h2>
+                        <h2 class="result-title">${isFraud ? 'FLAGGED AS FRAUD' : 'LOOKS LEGITIMATE'}</h2>
                     </div>
                     <div class="result-stats">
                         <div class="stat-box">
-                            <div class="stat-label">Fraud Probability</div>
-                            <div class="stat-value fraud">${d.fraud_probability}%</div>
+                            <div class="stat-label">Fraud Score</div>
+                            <div class="stat-value ${isFraud ? 'fraud' : 'legitimate'}">${d.fraud_score.toFixed(3)}</div>
                         </div>
                         <div class="stat-box">
-                            <div class="stat-label">Legitimate Score</div>
-                            <div class="stat-value legitimate">${d.legitimate_probability}%</div>
-                        </div>
-                        <div class="stat-box">
-                            <div class="stat-label">Risk Level</div>
-                            <div class="stat-value ${riskColor}">${d.risk_level}</div>
+                            <div class="stat-label">Flagged At</div>
+                            <div class="stat-value">${d.threshold.toFixed(3)}</div>
                         </div>
                     </div>
                 `;
@@ -684,27 +678,20 @@
                 btn.disabled = false;
             } catch (e) {
                 alert('Error: ' + e.message);
-                event.target.disabled = false;
+                btn.disabled = false;
             }
         }
 
-        // Load sample data
+        // Two real transactions from the held-out test set
+        const SAMPLES = {"fraud": [74159.0, -1.5488, 1.8087, -0.9535, 2.2131, -2.0157, -0.9135, -2.356, 1.1972, -1.6784, -3.5387, 3.1021, -3.9934, -1.9374, -3.8229, 0.831, -2.4754, -5.2119, -0.4139, 0.9333, 0.3908, 0.8551, 0.7747, 0.059, 0.3432, -0.4689, -0.2783, 0.6259, 0.3956, 76.94], "legit": [61290.0, 1.2288, -0.0634, 0.2741, 0.6475, -0.0481, 0.3721, -0.2242, 0.0799, 0.6408, -0.2731, -1.2527, 0.4651, 0.4005, -0.2928, -0.1018, -0.3998, 0.0343, -0.7836, 0.1413, -0.0966, -0.1296, -0.0838, -0.1517, -0.7004, 0.5986, 0.4914, 0.003, 0.0018, 11.5]};
+
         function loadSample(type) {
-            if (type === 'fraud') {
-                document.getElementById('time').value = '406';
-                document.getElementById('amount').value = '529';
-                const fv = [-3.04, 2.54, -2.54, 1.37, -0.96, 0.46, -0.82, 0.35, -0.58, 0.09, -2.26, 2.32, -0.49, 1.55, 0.43, -0.55, -0.14, 0.24, -0.28, 0.22, 0.13, -0.11, 0.09, -0.18, 0.36, 0.01, -0.02, 0.05];
-                for (let i = 1; i <= 28; i++) {
-                    document.getElementById('v' + i).value = fv[i - 1];
-                }
-            } else {
-                document.getElementById('time').value = '36000';
-                document.getElementById('amount').value = '12.50';
-                for (let i = 1; i <= 28; i++) {
-                    document.getElementById('v' + i).value = (Math.random() * 0.4 - 0.2).toFixed(3);
-                }
-            }
+            const row = SAMPLES[type];
+            document.getElementById('time').value = row[0];
+            document.getElementById('amount').value = row[29];
+            for (let i = 1; i <= 28; i++) document.getElementById('v' + i).value = row[i];
         }
+        loadSample('legit');
     </script>
 </body>
 </html>
